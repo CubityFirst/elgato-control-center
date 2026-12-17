@@ -61,7 +61,17 @@ const HEADER_ROW_H: f32 = 28.0;
 
 /// The header row, holding either the title and its buttons or, while adding, the IP field.
 fn header(s: &Ui) -> El {
-    let shell = row().key("header").items_center().gap(8.0).pt(12.0).pr(10.0).pb(8.0);
+    // Swapping title for IP field is instant: by default what leaves fades out over what came,
+    // and the old title and buttons show through the field for a moment.
+    let shell = row()
+        .key("header")
+        .items_center()
+        .gap(8.0)
+        .pt(12.0)
+        .pr(10.0)
+        .pb(8.0)
+        .child_exit_motion(rune::Anim::INSTANT)
+        .child_exit_opacity_motion(rune::Anim::INSTANT);
     if s.adding {
         return shell.pl(12.0).gap(6.0).child(add_row(s));
     }
