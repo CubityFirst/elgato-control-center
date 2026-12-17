@@ -2,8 +2,8 @@
 
 A small Windows tray app for Elgato Key Lights. Left-click the tray icon to open a
 popover where you can switch each light on or off and adjust brightness and colour
-temperature. Built with Rust + Tauri 2, so it ships as a single small `.exe` that uses
-the system WebView2 runtime.
+temperature. Built with Rust and [Rune](https://github.com/anomalyco/rune), a native
+GPU-rendered UI framework, so it ships as a single `.exe` with no WebView or other runtime.
 
 Not affiliated with or endorsed by Elgato or Corsair; "Elgato" and "Key Light" are their
 trademarks and are used here only to say which lights this works with.
@@ -15,62 +15,76 @@ trademarks and are used here only to say which lights this works with.
 - Per-light power switch, brightness (3–100 %) and temperature (2900–7000 K).
 - Tray icon reflects state: filled disc when any light is on, ring when all are off,
   dimmed when no light is reachable. It follows the taskbar's light/dark theme.
-- Tray menu: Open, All lights on/off, Rescan network, Start with Windows, Quit.
-  Middle-click toggles all.
+- Tray menu: Open, All lights on/off, Rescan network, Start with Windows, Show in Start menu, Quit.
+- Launching the app again while it runs opens the popover.
 - Remembers known lights between launches (`%APPDATA%\local.elgato-control-center\lights.json`),
   keyed by serial number, so a light that DHCP moves to a new IP is followed rather than duplicated.
 - Keyboard friendly: Tab through every control, arrow keys on sliders, Esc to close.
+  Screen readers get labelled buttons, a switch and sliders with their values.
 
 ## Build
 
-Requirements: Rust (stable) and the MSVC build tools. WebView2 is already part of Windows 11.
+Requirements: Rust and the MSVC build tools. `rust-toolchain.toml` pins the toolchain Rune
+needs (rustup installs it on first build).
 
 ```
-cd src-tauri
 cargo build --release
 ```
 
-The portable executable is `src-tauri\target\release\elgato-control-center.exe`.
-Copy it anywhere and run it; it lives only in the tray. It is a windowed program,
-so no console appears in either debug or release builds.
+The executable is `target\release\elgato-control-center.exe` (about 17 MB). It is a
+windowed program, so no console appears in either debug or release builds.
 
-## Installer
+## Installing
 
-The Tauri CLI (prebuilt, via npm) bundles a per-user NSIS setup that needs no admin rights:
+There is no installer: put the `.exe` wherever you want to keep it and run it. The first
+launch opens the popover with a short setup: start with Windows, and add a Start menu
+shortcut. Finishing it also lists the app in Settings > Apps, from where it uninstalls like
+any other app (`elgato-control-center.exe --uninstall`): that removes the shortcut, the
+startup entry and the saved lights, and leaves only the `.exe` for you to delete.
 
-```
-npm install
-npm run build
-```
+If the `.exe` is moved, the next launch from its new place takes over the shortcut, startup
+entry and Settings entry. A second copy that still exists elsewhere (a dev build, say) leaves
+them alone.
 
-The installer lands in `src-tauri\target\release\bundle\nsis\` as
-`Elgato Control Center_1.0.0_x64-setup.exe`. It adds a Start Menu entry and an
-uninstaller under Settings > Apps. NSIS itself is downloaded once by the CLI on first use.
+Rune is pre-release and pinned to one `dev` revision in `Cargo.toml`. To update it, change
+every `rev` there together, then rebuild and run the tests.
 
 ## Tests
 
 ```
-cd src-tauri
 cargo test
 ```
 
-Two opt-in tests touch real things and are skipped by default: one talks to a light,
-the other toggles the "Start with Windows" registry entry and restores it.
+The popover tests drive the real view headlessly (clicks, typing, hover). Two opt-in tests
+touch real things and are skipped by default: one talks to a light, the other toggles the
+"Start with Windows" registry entry and restores it.
 
 ```
 set ELGATO_TEST_LIGHT=192.168.1.50
 cargo test -- --ignored
 ```
 
+To look at the popover without a light, render it headlessly with sample data:
+
+```
+cargo run --features devtools -- --snap popover.png --scene demo --size 320x520 --scale 2
+```
+
+Scenes: `demo`, `empty`, `adding`, `welcome`.
+
 ## Layout
 
 ```
-src-tauri/src/main.rs       tray icon, popover positioning, commands, persistence
-src-tauri/src/store.rs      known-light map: keying by serial, merging network results
-src-tauri/src/lights.rs     mDNS discovery and the Key Light HTTP API
-src-tauri/src/autostart.rs  "Start with Windows" (HKCU Run key)
-src-tauri/windows/hooks.nsh uninstaller removes the startup entry
-ui/                         popover (plain HTML/CSS/JS, no build step)
+src/main.rs       tray icon and menu, window setup, single instance
+src/ui.rs         popover state: placement beside the tray icon, coalesced writes, scenes
+src/ui/view.rs    popover view
+src/backend.rs    known lights, persistence, scan/refresh/add/remove/set
+src/store.rs      known-light map: keying by serial, merging network results
+src/lights.rs     mDNS discovery and the Key Light HTTP API
+src/tray_look.rs  tray icon drawing and tooltip
+src/autostart.rs  "Start with Windows" (HKCU Run key)
+src/install.rs    first-run setup, Start menu shortcut, Settings > Apps entry, --uninstall
+build.rs          exe icon, larger main-thread stack
 ```
 
 ## Notes
@@ -79,8 +93,7 @@ ui/                         popover (plain HTML/CSS/JS, no build step)
 - The Key Light API is local HTTP on port 9123 (`/elgato/lights`, `/elgato/accessory-info`).
   Temperature is sent in mireds (143–344); the UI converts to Kelvin.
 - "Start with Windows" writes `HKCU\...\CurrentVersion\Run`, so it needs no admin rights and
-  respects being switched off in Settings > Apps > Startup. If the portable `.exe` is moved,
-  the entry is updated the next time it runs.
+  respects being switched off in Settings > Apps > Startup.
 
 ## License
 

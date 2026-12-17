@@ -1,0 +1,403 @@
+//! The popover: a dark card of quiet greys, colour only where it says something about the light
+//! (its temperature, and the dot that shows it is on).
+
+use super::*;
+
+mod c {
+    use rune::Color;
+
+    pub fn bg2() -> Color {
+        Color::srgb(0x2a2a2d)
+    }
+    pub fn bg() -> Color {
+        Color::srgb(0x1c1c1e)
+    }
+    pub fn line() -> Color {
+        Color::srgb(0x333336)
+    }
+    pub fn text() -> Color {
+        Color::srgb(0xf2f2f4)
+    }
+    pub fn muted() -> Color {
+        Color::srgb(0x98989f)
+    }
+    pub fn track() -> Color {
+        Color::srgb(0x3d3d40)
+    }
+    pub fn thumb() -> Color {
+        Color::srgb(0xf5f5f7)
+    }
+    pub fn error() -> Color {
+        Color::srgb(0xff8a80)
+    }
+}
+
+fn font(size: f32, weight: f32) -> TextStyle {
+    TextStyle::new(size, weight)
+}
+
+fn icon_button(key: &str, label: &str, glyph: &'static Icon, spin: bool) -> El {
+    let mut g = icon(glyph, 14.0).color(c::muted());
+    if spin {
+        g = g.looping(LoopSpec::rotation(0.9));
+    }
+    el().key(key)
+        .role("button")
+        .label(label)
+        .help(label)
+        .size(HEADER_ROW_H, HEADER_ROW_H)
+        .radius(8.0)
+        .center()
+        .hover_fill(c::bg2())
+        .press_fill(c::line())
+        .focus_ring(1.0, 1.0, c::muted())
+        .child(g)
+}
+
+/// Height of every row the header holds (its buttons, the IP field), so swapping between the
+/// title and the add row never changes the window's height. Resizing the window on Windows
+/// shows a frame of the old picture at the new size: a visible flicker.
+const HEADER_ROW_H: f32 = 28.0;
+
+/// The header row, holding either the title and its buttons or, while adding, the IP field.
+fn header(s: &Ui) -> El {
+    let shell = row().key("header").items_center().gap(8.0).pt(12.0).pr(10.0).pb(8.0);
+    if s.adding {
+        return shell.pl(12.0).gap(6.0).child(add_row(s));
+    }
+    let (on, total) = on_count(s);
+    let count = if total == 0 { String::new() } else { format!("{on} of {total} on") };
+    shell
+        .pl(16.0)
+        .child(text("Key Lights").font(font(12.0, 600.0)).color(c::muted()))
+        .child(
+            text(count)
+                .font(font(12.0, 400.0).features("'tnum' 1"))
+                .color(c::muted())
+                .grow(1.0),
+        )
+        .child(
+            row()
+                .gap(2.0)
+                .child(
+                    icon_button("add-toggle", "Add a light by IP address", &PLUS, false)
+                        .on_press(toggle_add_row),
+                )
+                .child(icon_button("rescan", "Rescan network", &REFRESH, s.scanning).on_press(press_rescan)),
+        )
+}
+
+fn add_row(s: &Ui) -> El {
+    let field = el()
+        .key("add-field")
+        .grow(1.0)
+        .shrink()
+        .h(HEADER_ROW_H)
+        .px(10.0)
+        .radius(8.0)
+        .fill(c::bg2())
+        .border(1.0, if s.add_ip.focused { c::muted() } else { c::line() })
+        .items_center()
+        .child(ip_field(s, font(13.0, 400.0), c::text(), c::muted()));
+    let button = el()
+        .key("add-submit")
+        .role("button")
+        .label("Add")
+        .h(HEADER_ROW_H)
+        .px(12.0)
+        .radius(8.0)
+        .center()
+        .fill(c::bg2())
+        .border(1.0, c::line())
+        .hover_border(c::muted())
+        .focus_ring(1.0, 1.0, c::muted())
+        .on_press(press_add)
+        .child(text("Add").font(font(13.0, 500.0)).color(c::text()));
+    let cancel = icon_button("add-toggle", "Cancel adding a light", &CLOSE, false).on_press(toggle_add_row);
+    row().key("add-row").grow(1.0).shrink().min_w(0.0).items_center().gap(6.0).child(field).child(button).child(cancel)
+}
+
+/// The on/off switch: a light's power, and the first-run choices.
+fn switch(key: String, label: &str, on: bool) -> El {
+    let knob = el()
+        .size(16.0, 16.0)
+        .radius(8.0)
+        .fill(if on { c::bg() } else { c::thumb() })
+        .absolute(if on { 18.0 } else { 2.0 }, 2.0);
+    el().key(key)
+        .role("switch")
+        .label(label)
+        .help(label)
+        .checked(on)
+        .focusable(true)
+        .size(36.0, 20.0)
+        .radius(10.0)
+        .fill(if on { c::thumb() } else { c::track() })
+        .focus_ring(1.0, 2.0, c::muted())
+        .motion(rune::tok::motion::SNAPPY)
+        .child(knob)
+}
+
+fn power_switch(l: &Light) -> El {
+    switch(format!("power-{}", l.id), "Power", l.on).on_press(toggle_power(&l.id))
+}
+
+/// A first-run choice: its name, and a switch for it.
+fn choice(key: &str, label: &str, on: bool, flip: fn(&mut Setup)) -> El {
+    row()
+        .items_center()
+        .gap(10.0)
+        .child(text(label).font(font(13.0, 400.0)).color(c::text()).grow(1.0))
+        .child(switch(key.into(), label, on).on_press(move |s: &mut Ui| {
+            if let Some(setup) = s.setup.as_mut() {
+                flip(setup);
+            }
+        }))
+}
+
+/// Shown until the first launch is set up: what the app is, where it lives, and the two
+/// things a real installer would have done.
+fn welcome(setup: Setup) -> El {
+    let done = el()
+        .key("setup-done")
+        .role("button")
+        .label("Done")
+        .h(30.0)
+        .px(16.0)
+        .radius(8.0)
+        .center()
+        .fill(c::thumb())
+        .hover_fill(Color::srgb(0xdcdce0))
+        .focus_ring(1.0, 2.0, c::muted())
+        .on_press(|s: &mut Ui| s.finish_setup())
+        .child(text("Done").font(font(13.0, 600.0)).color(c::bg()));
+    col()
+        .key("setup")
+        .pt(12.0)
+        .px(16.0)
+        .pb(16.0)
+        .gap(12.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], c::line())
+        .child(
+            col()
+                .gap(4.0)
+                .child(text("Welcome").font(font(14.0, 600.0)).color(c::text()))
+                .child(
+                    text("This lives in the tray. Click its icon whenever you want your lights.")
+                        .font(font(12.0, 400.0))
+                        .color(c::muted())
+                        .wrap(),
+                ),
+        )
+        .child(
+            col()
+                .gap(8.0)
+                .child(choice("setup-autostart", "Start with Windows", setup.autostart, |s| {
+                    s.autostart = !s.autostart
+                }))
+                .child(choice("setup-start-menu", "Add to Start menu", setup.start_menu, |s| {
+                    s.start_menu = !s.start_menu
+                })),
+        )
+        .child(
+            row()
+                .items_center()
+                .gap(12.0)
+                .child(
+                    text("Windows hides new tray icons: drag this one onto the taskbar.")
+                        .font(font(11.0, 400.0))
+                        .color(c::muted())
+                        .wrap()
+                        .grow(1.0)
+                        .shrink()
+                        .min_w(0.0),
+                )
+                .child(done),
+        )
+}
+
+const KNOB: f32 = 16.0;
+const HIT_H: f32 = 20.0;
+const BAR_H: f32 = 4.0;
+
+/// A gradient track with a ringed knob, everything faded towards the card by `fade` but opaque,
+/// so a dimmed knob still hides the track under it.
+fn track(frac: f32, stops: &[(f32, Color)], fade: f32) -> El {
+    let f = |col: Color| faded(col, c::bg(), fade);
+    let knob = el()
+        .grid_place(1, 1, 0, 1)
+        .size(KNOB, KNOB)
+        .mt((HIT_H - KNOB) * 0.5)
+        .radius(KNOB * 0.5)
+        .fill(f(c::muted()))
+        .center()
+        .child(
+            el().size(KNOB - 2.0, KNOB - 2.0)
+                .radius((KNOB - 2.0) * 0.5)
+                .fill(c::bg())
+                .center()
+                .child(el().size(KNOB - 6.0, KNOB - 6.0).radius((KNOB - 6.0) * 0.5).fill(f(c::thumb()))),
+        );
+    knob_grid(frac, KNOB)
+        .h(HIT_H)
+        .child(
+            el().grid_place(0, 3, 0, 1)
+                .h(BAR_H)
+                .mt((HIT_H - BAR_H) * 0.5)
+                .radius(BAR_H * 0.5)
+                .linear_gradient(std::f32::consts::FRAC_PI_2, stops),
+        )
+        .child(knob)
+        .focus_ring(1.0, 2.0, c::muted())
+}
+
+fn control_row(label: &str, slider: El, value: String, fade: f32) -> El {
+    let muted = faded(c::muted(), c::bg(), fade.max(0.6));
+    row()
+        .items_center()
+        .gap(10.0)
+        .mt(4.0)
+        .child(text(label).font(font(11.0, 400.0)).color(muted).w(76.0))
+        .child(slider)
+        .child(
+            text(value)
+                .font(font(11.0, 400.0).features("'tnum' 1"))
+                .color(muted)
+                .w(48.0)
+                .align(rune::Align::End),
+        )
+}
+
+/// On: a dot in the light's own colour. Off: an empty ring. Offline: nothing.
+fn state_dot(l: &Light) -> El {
+    let dot = el().size(8.0, 8.0).radius(4.0);
+    if !l.reachable {
+        dot
+    } else if l.on {
+        dot.fill(temp_color(kelvin_frac(l)))
+    } else {
+        dot.border(1.5, c::muted())
+    }
+}
+
+fn light_card(l: &Light) -> El {
+    let sub = detail_line(l);
+    let remove = el()
+        .key(format!("remove-{}", l.id))
+        .role("button")
+        .label("Forget this light")
+        .help("Forget this light")
+        .size(18.0, 18.0)
+        .radius(4.0)
+        .center()
+        .hover_fill(c::bg2())
+        .focus_ring(1.0, 1.0, c::muted())
+        .group_opacity(0.0, 1.0)
+        .on_press(forget(&l.id))
+        .child(icon(&CLOSE, 10.0).color(c::muted()));
+    let title = row()
+        .items_center()
+        .gap(8.0)
+        .child(state_dot(l))
+        .child(text(display_name(l)).font(font(14.0, 600.0)).color(c::text()).truncate());
+    let meta = col()
+        .grow(1.0)
+        .shrink()
+        .min_w(0.0)
+        .gap(2.0)
+        .child(title)
+        .child(
+            row()
+                .items_center()
+                .gap(4.0)
+                .pl(16.0)
+                .child(text(sub).font(font(11.0, 400.0)).color(c::muted()).truncate())
+                .child(remove),
+        );
+
+    let fade = if !l.reachable {
+        0.3
+    } else if !l.on {
+        0.5
+    } else {
+        1.0
+    };
+    let grey = [(0.0, faded(Color::srgb(0x4a4a4e), c::bg(), fade)), (1.0, faded(Color::srgb(0xe8e8ec), c::bg(), fade))];
+    let bri = brightness_slider(l, KNOB, track(brightness_frac(l), &grey, fade));
+    let temp = temperature_slider(l, KNOB, track(kelvin_frac(l), &temp_stops(c::bg(), fade), fade));
+    let controls = col()
+        .child(control_row("Brightness", bri, format!("{}%", l.brightness), fade))
+        .child(control_row("Temperature", temp, format!("{} K", kelvin_of(l)), fade));
+
+    col()
+        .key(format!("light-{}", l.id))
+        .hover_group()
+        .pt(12.0)
+        .px(16.0)
+        .pb(12.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], c::line())
+        .child(row().items_center().gap(10.0).mb(8.0).child(meta).child(power_switch(l)))
+        .child(controls)
+}
+
+static BULB: Icon = Icon {
+    name: "bulb",
+    view: 16.0,
+    body: r#"<path d="M5.5 11.2C4.3 10.3 3.5 8.9 3.5 7.3a4.5 4.5 0 0 1 9 0c0 1.6-.8 3-2 3.9v1.3H5.5z" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round" fill="none"/><path d="M6 14.5h4" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" fill="none"/>"#,
+};
+
+fn empty_state() -> El {
+    col()
+        .key("empty")
+        .items_center()
+        .gap(4.0)
+        .pt(24.0)
+        .px(24.0)
+        .pb(28.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], c::line())
+        .child(icon(&BULB, 32.0).color(c::muted()).mb(8.0))
+        .child(text("No lights found").font(font(14.0, 600.0)).color(c::text()))
+        .child(
+            text("Make sure the light is on the same network, then rescan or add it by IP.")
+                .font(font(12.0, 400.0))
+                .color(c::muted())
+                .wrap()
+                .align(rune::Align::Center),
+        )
+}
+
+pub fn view(s: &Ui, _: &mut Cx<Ui>) -> El {
+    let mut card = col()
+        .key("card")
+        .w_full()
+        .max_h(CARD_MAX_H)
+        .min_h(0.0)
+        .fill(c::bg())
+        .border(1.0, c::line())
+        .radius(12.0)
+        .clip_rounded(12.0)
+        .shadow(1.0, 3.0, Color::BLACK.alpha(0.4))
+        .shadow(8.0, 24.0, Color::BLACK.alpha(0.45))
+        .child(header(s));
+    if let Some(setup) = s.setup {
+        card = card.child(welcome(setup));
+    }
+    if let Some((t, err)) = status_line(s) {
+        card = card.child(
+            text(t)
+                .key("status")
+                .font(font(12.0, 400.0))
+                .color(if err { c::error() } else { c::muted() })
+                .wrap()
+                .px(16.0)
+                .pb(8.0),
+        );
+    }
+    if !s.lights.is_empty() {
+        let list = s.lights.iter().fold(col().key("lights"), |c, l| c.child(light_card(l)));
+        card = card.child(list.scroll(ScrollSpec::default()).shrink().min_h(0.0));
+    } else if !s.scanning {
+        card = card.child(empty_state());
+    }
+    col().key("root").w_full().padding(MARGIN).child(card)
+}

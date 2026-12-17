@@ -1,3 +1,4 @@
+/target/
+# Leftovers from the Tauri build; safe to delete.
 node_modules/
-src-tauri/target/
-src-tauri/gen/
+src-tauri/
