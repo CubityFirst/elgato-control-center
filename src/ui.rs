@@ -768,4 +768,22 @@ mod tests {
         assert_eq!(mired_to_kelvin(TEMP_MIN), 7000.0);
         assert_eq!(mired_to_kelvin(TEMP_MAX), 2900.0);
     }
+
+    #[test]
+    fn state_dot_brightens_with_the_light() {
+        let light = |b: u8| {
+            let mut l = Light::new("10.0.0.1".into(), 9123, "L".into(), false);
+            l.on = true;
+            l.reachable = true;
+            l.brightness = b;
+            l.temperature = 213;
+            l
+        };
+        let sum = |c: Color| c.r + c.g + c.b;
+        let [dim, mid, full] = [3, 50, 100].map(|b| view::dot_color(&light(b)));
+        assert!(sum(dim) < sum(mid) && sum(mid) < sum(full), "{dim:?} {mid:?} {full:?}");
+        // Full brightness is the light's own colour; the dimmest still stands off the card.
+        assert_eq!(full, temp_color(kelvin_frac(&light(100))));
+        assert!(sum(dim) > sum(Color::srgb(0x1c1c1e)) + 0.1, "{dim:?}");
+    }
 }

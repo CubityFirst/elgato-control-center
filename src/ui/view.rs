@@ -1,5 +1,5 @@
 //! The popover: a dark card of quiet greys, colour only where it says something about the light
-//! (its temperature, and the dot that shows it is on).
+//! (its temperature, and the dot that shows it is on and how bright).
 
 use super::*;
 
@@ -278,13 +278,23 @@ fn control_row(label: &str, slider: El, value: String, fade: f32) -> El {
         )
 }
 
-/// On: a dot in the light's own colour. Off: an empty ring. Offline: nothing.
+/// How strongly the dot shows at the lowest brightness, so a dim light still reads as on.
+const DOT_MIN_ALPHA: f32 = 0.35;
+
+/// The dot of a light that is on: the light's own colour, as bright as the light is.
+pub(super) fn dot_color(l: &Light) -> Color {
+    let glow = DOT_MIN_ALPHA + (1.0 - DOT_MIN_ALPHA) * brightness_frac(l).clamp(0.0, 1.0);
+    faded(temp_color(kelvin_frac(l)), c::bg(), glow)
+}
+
+/// On: a dot in the light's own colour, as bright as the light is. Off: an empty ring.
+/// Offline: nothing.
 fn state_dot(l: &Light) -> El {
     let dot = el().size(8.0, 8.0).radius(4.0);
     if !l.reachable {
         dot
     } else if l.on {
-        dot.fill(temp_color(kelvin_frac(l)))
+        dot.fill(dot_color(l))
     } else {
         dot.border(1.5, c::muted())
     }
