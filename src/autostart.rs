@@ -8,7 +8,7 @@ mod imp {
     const RUN: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
     /// Where Settings > Apps > Startup records a switched-off entry, leaving the Run value in place.
     const APPROVED: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
-    /// Also referenced by the uninstaller hook in `windows/hooks.nsh`.
+    /// The Tauri build's NSIS uninstaller removes this same value.
     const VALUE: &str = "Elgato Control Center";
 
     fn command() -> std::io::Result<String> {
@@ -52,14 +52,15 @@ mod imp {
         Ok(())
     }
 
-    /// Points an existing entry at this executable, in case the portable .exe was moved.
+    /// Points the entry at this executable when the one it names is gone (the portable exe was
+    /// moved). One that still exists is another copy's, and stays.
     pub fn sync_path() {
-        if let (Some(current), Ok(wanted)) = (registered(), command()) {
-            if !current.eq_ignore_ascii_case(&wanted) {
-                let _ = RegKey::predef(HKEY_CURRENT_USER)
-                    .open_subkey_with_flags(RUN, winreg::enums::KEY_SET_VALUE)
-                    .and_then(|k| k.set_value(VALUE, &wanted));
-            }
+        let (Some(current), Ok(wanted)) = (registered(), command()) else { return };
+        let target = std::path::PathBuf::from(current.trim().trim_matches('"'));
+        if !current.eq_ignore_ascii_case(&wanted) && !target.exists() {
+            let _ = RegKey::predef(HKEY_CURRENT_USER)
+                .open_subkey_with_flags(RUN, winreg::enums::KEY_SET_VALUE)
+                .and_then(|k| k.set_value(VALUE, &wanted));
         }
     }
 }

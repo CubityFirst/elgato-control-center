@@ -1,0 +1,771 @@
+//! The popover: its state, view, placement beside the tray icon, and the writes it sends.
+
+use crate::backend::Backend;
+use crate::lights::{Light, Patch, TEMP_MAX, TEMP_MIN};
+use rune::tok::TextStyle;
+use rune::{
+    AppHandle, Color, Cx, El, GridTrack, Icon, Key, KeyEvent, LoopSpec, ResizeAnchor, ScrollSpec,
+    TextEdit, Tx, WindowGeometry, col, el, icon, row, text, text_input,
+};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+/// Logical width of the popover window, including the card's shadow margin.
+pub const WIDTH: f32 = 320.0;
+/// Room around the card for its shadow.
+const MARGIN: f32 = 12.0;
+/// The card never grows past this; the light list scrolls instead.
+const CARD_MAX_H: f32 = 616.0;
+/// A tray click this soon after the popover hid (by losing focus to that very click) closes it.
+const REOPEN_GUARD: Duration = Duration::from_millis(300);
+
+// ---------- colour temperature ----------
+
+const KELVIN_MIN: f32 = 2900.0;
+const KELVIN_MAX: f32 = 7000.0;
+
+fn mired_to_kelvin(m: u16) -> f32 {
+    ((1e6 / f32::from(m.max(1)) / 50.0).round() * 50.0).clamp(KELVIN_MIN, KELVIN_MAX)
+}
+
+fn kelvin_to_mired(k: f32) -> u16 {
+    ((1e6 / k.max(1.0)).round() as u16).clamp(TEMP_MIN, TEMP_MAX)
+}
+
+// ---------- state ----------
+
+#[derive(Default)]
+struct Pending {
+    /// Changes not yet sent.
+    patch: Patch,
+    /// A request for this light is on the wire; at most one is.
+    inflight: bool,
+}
+
+fn patch_is_empty(p: &Patch) -> bool {
+    p.on.is_none() && p.brightness.is_none() && p.temperature.is_none()
+}
+
+pub struct Ui {
+    backend: Arc<Backend>,
+    me: AppHandle<Ui>,
+    lights: Vec<Light>,
+    scanning: bool,
+    status: Option<(String, bool)>,
+    adding: bool,
+    add_ip: TextEdit,
+    pending: HashMap<String, Pending>,
+    /// The light whose slider is being dragged; network answers must not move it.
+    dragging: Option<String>,
+    visible: bool,
+    hidden_at: Option<Instant>,
+    /// First-run choices, while the welcome panel is up.
+    pub setup: Option<Setup>,
+}
+
+/// What the first-run panel will set up when it's confirmed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Setup {
+    pub autostart: bool,
+    pub start_menu: bool,
+}
+
+impl Default for Setup {
+    fn default() -> Self {
+        Setup { autostart: true, start_menu: true }
+    }
+}
+
+impl Ui {
+    pub fn new(backend: Arc<Backend>, me: AppHandle<Ui>) -> Self {
+        let lights = backend.snapshot();
+        Ui {
+            backend,
+            me,
+            lights,
+            scanning: false,
+            status: None,
+            adding: false,
+            add_ip: TextEdit::new(""),
+            pending: HashMap::new(),
+            dragging: None,
+            visible: false,
+            hidden_at: None,
+            setup: None,
+        }
+    }
+
+    /// Applies the first-run choices and puts the panel away.
+    pub fn finish_setup(&mut self) {
+        let Some(choice) = self.setup else { return };
+        match crate::install::set_up(choice.autostart, choice.start_menu) {
+            Ok(()) => self.setup = None,
+            Err(e) => self.set_status(format!("Couldn't finish setting up: {e}"), true),
+        }
+    }
+
+    fn holds_local_values(&self, id: &str) -> bool {
+        self.pending.contains_key(id) || self.dragging.as_deref() == Some(id)
+    }
+
+    /// Takes a fresh list from the backend, keeping values the user is still changing.
+    pub fn set_lights(&mut self, list: Vec<Light>) {
+        let mut next = list;
+        for l in &mut next {
+            if self.holds_local_values(&l.id) {
+                if let Some(cur) = self.lights.iter().find(|c| c.id == l.id) {
+                    l.on = cur.on;
+                    l.brightness = cur.brightness;
+                    l.temperature = cur.temperature;
+                }
+            }
+        }
+        self.lights = next;
+    }
+
+    pub fn set_scanning(&mut self, on: bool) {
+        self.scanning = on;
+    }
+
+    fn set_status(&mut self, text: impl Into<String>, error: bool) {
+        self.status = Some((text.into(), error));
+    }
+
+    // ---------- showing and hiding ----------
+
+    /// The tray icon was clicked.
+    pub fn toggle(&mut self, tray: Option<[i32; 4]>, tx: &mut Tx) {
+        if self.visible {
+            self.hide();
+        } else if !self.hidden_at.is_some_and(|t| t.elapsed() < REOPEN_GUARD) {
+            self.show(tray, tx);
+        }
+    }
+
+    pub fn show(&mut self, tray: Option<[i32; 4]>, tx: &mut Tx) {
+        let (anchor, pos) = placement(tray);
+        tx.set_resize_anchor(anchor);
+        if let Some(pos) = pos {
+            self.me.set_position(pos);
+        }
+        self.visible = true;
+        self.me.open();
+        self.refresh();
+    }
+
+    fn hide(&mut self) {
+        if self.visible {
+            self.visible = false;
+            self.hidden_at = Some(Instant::now());
+            self.me.hide();
+        }
+    }
+
+    // ---------- network actions ----------
+
+    fn refresh(&self) {
+        let b = self.backend.clone();
+        std::thread::spawn(move || b.refresh());
+    }
+
+    fn rescan(&mut self) {
+        if self.scanning {
+            return;
+        }
+        self.scanning = true;
+        let b = self.backend.clone();
+        std::thread::spawn(move || b.rescan());
+    }
+
+    fn submit_add(&mut self) {
+        let ip = self.add_ip.text.trim().to_string();
+        if ip.is_empty() {
+            return;
+        }
+        self.set_status(format!("Checking {ip}…"), false);
+        let (b, me) = (self.backend.clone(), self.me.clone());
+        std::thread::spawn(move || {
+            let result = b.add(&ip);
+            me.update(move |s, _| match result {
+                Ok(()) => {
+                    s.add_ip = TextEdit::new("");
+                    s.adding = false;
+                    s.status = None;
+                }
+                Err(e) => s.set_status(e, true),
+            });
+        });
+    }
+
+    fn remove(&mut self, id: &str) {
+        self.lights.retain(|l| l.id != id);
+        self.pending.remove(id);
+        let (b, id) = (self.backend.clone(), id.to_string());
+        std::thread::spawn(move || b.remove(&id));
+    }
+
+    /// Applies a change on screen at once and queues it for the light: one request in
+    /// flight per light, later changes merged into the next one.
+    fn change(&mut self, id: &str, f: impl Fn(&mut Patch, &mut Light)) {
+        let Some(light) = self.lights.iter_mut().find(|l| l.id == id) else {
+            return;
+        };
+        let p = self.pending.entry(id.to_string()).or_default();
+        f(&mut p.patch, light);
+        if !p.inflight {
+            self.flush(id);
+        }
+    }
+
+    fn flush(&mut self, id: &str) {
+        let Some(p) = self.pending.get_mut(id) else {
+            return;
+        };
+        if patch_is_empty(&p.patch) {
+            self.pending.remove(id);
+            return;
+        }
+        let patch = std::mem::take(&mut p.patch);
+        p.inflight = true;
+        let (b, me, id) = (self.backend.clone(), self.me.clone(), id.to_string());
+        std::thread::spawn(move || {
+            let result = b.set(&id, &patch);
+            me.update(move |s, _| s.sent(&id, result));
+        });
+    }
+
+    fn sent(&mut self, id: &str, result: Result<Light, String>) {
+        let more = self
+            .pending
+            .get_mut(id)
+            .map(|p| {
+                p.inflight = false;
+                !patch_is_empty(&p.patch)
+            })
+            .unwrap_or(false);
+        match result {
+            Ok(updated) => {
+                self.status = None;
+                if !more && self.dragging.as_deref() != Some(id) {
+                    if let Some(l) = self.lights.iter_mut().find(|l| l.id == id) {
+                        *l = updated;
+                    }
+                }
+            }
+            Err(e) => {
+                if let Some(l) = self.lights.iter_mut().find(|l| l.id == id) {
+                    l.reachable = false;
+                    let who = if l.name.is_empty() { l.ip.clone() } else { l.name.clone() };
+                    self.set_status(format!("Could not reach {who}: {e}"), true);
+                }
+            }
+        }
+        self.flush(id);
+    }
+
+    fn drag(&mut self, id: &str, done: bool) {
+        if done {
+            if self.dragging.as_deref() == Some(id) {
+                self.dragging = None;
+            }
+        } else {
+            self.dragging = Some(id.to_string());
+        }
+    }
+}
+
+// ---------- placement ----------
+
+/// Where to put the popover for a tray icon at `tray` (physical `[x, y, w, h]`): above it,
+/// growing upwards, or below it when the taskbar is at the top of the screen.
+fn placement(tray: Option<[i32; 4]>) -> (ResizeAnchor, Option<(i32, i32)>) {
+    let displays = rune::displays();
+    let display = tray
+        .and_then(|[x, y, w, h]| {
+            let (cx, cy) = (x + w / 2, y + h / 2);
+            displays.iter().find(|d| {
+                cx >= d.position.0
+                    && cy >= d.position.1
+                    && cx < d.position.0 + d.size.0 as i32
+                    && cy < d.position.1 + d.size.1 as i32
+            })
+        })
+        .or_else(|| displays.iter().find(|d| d.primary))
+        .or(displays.first());
+    let Some(display) = display else {
+        return (ResizeAnchor::Bottom, None);
+    };
+    let scale = display.scale;
+    let ((wa_x, wa_y), (wa_w, wa_h)) = display.work_area();
+    let (wa_w, wa_h) = (wa_w as i32, wa_h as i32);
+    let w = (f64::from(WIDTH) * scale).round() as i32;
+    let gap = (6.0 * scale).round() as i32 - (f64::from(MARGIN) * scale).round() as i32;
+
+    let (anchor, x, y) = match tray {
+        Some([tx, ty, tw, th]) => {
+            let x = tx + tw / 2 - w / 2;
+            if ty < wa_y + wa_h / 2 {
+                // Taskbar at the top: hang the popover below the icon.
+                (ResizeAnchor::Top, x, ty + th + gap)
+            } else {
+                // `y` is where the window's bottom edge goes; the window is moved up by its
+                // own height once Rune lays it out (bottom anchor).
+                (ResizeAnchor::Bottom, x, ty - gap)
+            }
+        }
+        None => (ResizeAnchor::Bottom, wa_x + wa_w - w, wa_y + wa_h),
+    };
+    let x = x.clamp(wa_x, (wa_x + wa_w - w).max(wa_x));
+    match anchor {
+        ResizeAnchor::Top => (anchor, Some((x, y.clamp(wa_y, wa_y + wa_h)))),
+        _ => {
+            // Bottom-anchored: place the current frame's bottom edge at `y`.
+            let h = current_height();
+            (anchor, Some((x, (y.min(wa_y + wa_h) - h).max(wa_y))))
+        }
+    }
+}
+
+thread_local! {
+    static HEIGHT: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
+}
+
+fn current_height() -> i32 {
+    HEIGHT.with(std::cell::Cell::get)
+}
+
+/// Keeps the window's physical height for placement.
+pub fn on_geometry(_: &mut Ui, g: WindowGeometry, _: &mut Tx) -> bool {
+    HEIGHT.with(|h| h.set(g.physical_size.1 as i32));
+    false
+}
+
+// ---------- window hooks ----------
+
+pub fn on_focus(s: &mut Ui, focused: bool, _: &mut Tx) {
+    if !focused {
+        s.hide();
+    }
+}
+
+/// Uninstalling asks a running copy to quit through a link (see `install::QUIT_LINK`).
+pub fn on_open_url(_: &mut Ui, url: &str, tx: &mut Tx) {
+    if url.eq_ignore_ascii_case(crate::install::QUIT_LINK) {
+        tx.quit();
+    }
+}
+
+/// A second launch of the app shows the popover.
+pub fn on_reopen(s: &mut Ui, _: bool, tx: &mut Tx) -> bool {
+    s.show(None, tx);
+    true
+}
+
+pub fn on_key(s: &mut Ui, ev: &KeyEvent, _: &mut Tx) -> bool {
+    if ev.key == Key::Escape {
+        // First Escape leaves the add row, the next closes the popover.
+        if s.adding {
+            toggle_add_row(s);
+        } else {
+            s.hide();
+        }
+        return true;
+    }
+    false
+}
+
+// ---------- view ----------
+
+pub const SCENES: &[(&str, fn(&mut Ui))] = &[
+    ("demo", demo),
+    ("empty", |s| s.lights.clear()),
+    ("adding", |s| {
+        demo(s);
+        s.adding = true;
+        s.set_status("No Elgato light answered at 10.0.0.9:9123", true);
+    }),
+    ("welcome", |s| {
+        s.lights.clear();
+        s.scanning = true;
+        s.setup = Some(Setup::default());
+    }),
+];
+
+/// Sample lights for headless snapshots (`--scene demo`).
+fn demo(s: &mut Ui) {
+    let mk = |id: &str, name: &str, ip: &str, on: bool, reachable: bool, b: u8, t: u16| {
+        let mut l = Light::new(ip.into(), 9123, name.into(), false);
+        l.id = id.into();
+        l.product = "Elgato Key Light".into();
+        l.on = on;
+        l.reachable = reachable;
+        l.brightness = b;
+        l.temperature = t;
+        l
+    };
+    s.lights = vec![
+        mk("A", "Desk left", "10.16.250.21", true, true, 64, 213),
+        mk("B", "Desk right", "10.16.250.22", false, true, 30, 300),
+        mk("C", "Shelf", "10.16.250.40", false, false, 50, 160),
+    ];
+}
+
+// ---------- view helpers ----------
+
+mod view;
+pub use view::view;
+
+// Element keys the tests (and screen-reader automation ids) rely on:
+// `add-toggle`, `rescan`, `add-ip`, `add-submit`, `status`, `empty`, `light-{id}`,
+// `power-{id}`, `remove-{id}`, `bri-{id}`, `temp-{id}`.
+
+/// The light's name, or a stand-in while it has none.
+fn display_name(l: &Light) -> String {
+    if l.name.trim().is_empty() { format!("Key Light ({})", l.ip) } else { l.name.clone() }
+}
+
+fn product_name(l: &Light) -> &str {
+    if l.product.trim().is_empty() { "Elgato light" } else { &l.product }
+}
+
+/// The product without the maker's name, which every light here shares: "Key Light".
+fn model_name(l: &Light) -> &str {
+    let p = product_name(l);
+    p.strip_prefix("Elgato ").unwrap_or(p)
+}
+
+/// The line under a light's name: its model and address, or that it isn't answering.
+fn detail_line(l: &Light) -> String {
+    if l.reachable { format!("{} · {}", model_name(l), l.ip) } else { format!("Offline · {}", l.ip) }
+}
+
+fn kelvin_of(l: &Light) -> f32 {
+    mired_to_kelvin(l.temperature)
+}
+
+/// Where brightness sits along its 3..=100 range, 0..=1.
+fn brightness_frac(l: &Light) -> f32 {
+    (f32::from(l.brightness) - 3.0) / 97.0
+}
+
+/// Where temperature sits along 2900..=7000 K, 0..=1 (warm at 0).
+fn kelvin_frac(l: &Light) -> f32 {
+    (kelvin_of(l) - KELVIN_MIN) / (KELVIN_MAX - KELVIN_MIN)
+}
+
+/// The status line to show: an outcome, or the scan in progress. `(text, is_error)`.
+fn status_line(s: &Ui) -> Option<(&str, bool)> {
+    match &s.status {
+        Some((t, err)) => Some((t.as_str(), *err)),
+        None if s.scanning => Some(("Searching the network…", false)),
+        None => None,
+    }
+}
+
+/// How many reachable lights are on, of how many reachable.
+fn on_count(s: &Ui) -> (usize, usize) {
+    let reachable = s.lights.iter().filter(|l| l.reachable);
+    let total = reachable.clone().count();
+    (reachable.filter(|l| l.on).count(), total)
+}
+
+/// Press handler for a light's power switch.
+fn toggle_power(id: &str) -> impl Fn(&mut Ui) + 'static {
+    let id = id.to_string();
+    move |s: &mut Ui| {
+        s.change(&id, |p, l| {
+            l.on = !l.on;
+            p.on = Some(l.on);
+        })
+    }
+}
+
+/// Press handler for a light's forget button.
+fn forget(id: &str) -> impl Fn(&mut Ui) + 'static {
+    let id = id.to_string();
+    move |s: &mut Ui| s.remove(&id)
+}
+
+fn toggle_add_row(s: &mut Ui) {
+    s.adding = !s.adding;
+    s.add_ip.focused = s.adding;
+}
+
+fn press_rescan(s: &mut Ui) {
+    s.rescan();
+}
+
+fn press_add(s: &mut Ui) {
+    s.submit_add();
+}
+
+/// The IP field with its editing and submit wiring; the view styles the box around it.
+fn ip_field(s: &Ui, style: TextStyle, color: Color, placeholder: Color) -> El {
+    text_input(&s.add_ip, style)
+        .key("add-ip")
+        .label("Light IP address")
+        .single_line()
+        .w_full()
+        .color(color)
+        .placeholder("192.168.1.50", placeholder)
+        .on_edit(|s: &mut Ui| &mut s.add_ip)
+        .on_submit(|s: &mut Ui, _: &mut Tx| s.submit_add())
+}
+
+/// The brightness slider's behaviour (drag, keys, screen reader) around the view's own visual.
+/// `knob` is the knob's diameter in `content`, which must fill the slider's width.
+fn brightness_slider(l: &Light, knob: f32, content: El) -> El {
+    let id = l.id.clone();
+    rune_kit::headless::Slider::new(format!("bri-{}", l.id), f32::from(l.brightness))
+        .range(3.0..=100.0)
+        .step(1.0)
+        .knob_size(knob)
+        .label("Brightness")
+        .value_text(format!("{}%", l.brightness))
+        .disabled(!l.reachable)
+        .content(content)
+        .on_change(move |s: &mut Ui, v: f32, done: bool| {
+            s.drag(&id, done);
+            let v = v.round().clamp(3.0, 100.0) as u8;
+            s.change(&id, |p, l| {
+                l.brightness = v;
+                p.brightness = Some(v);
+            });
+        })
+        .build()
+}
+
+/// The colour-temperature slider's behaviour, in Kelvin, around the view's own visual.
+fn temperature_slider(l: &Light, knob: f32, content: El) -> El {
+    let id = l.id.clone();
+    let kelvin = kelvin_of(l);
+    rune_kit::headless::Slider::new(format!("temp-{}", l.id), kelvin)
+        .range(KELVIN_MIN..=KELVIN_MAX)
+        .step(50.0)
+        .knob_size(knob)
+        .label("Colour temperature")
+        .value_text(format!("{kelvin} K"))
+        .disabled(!l.reachable)
+        .content(content)
+        .on_change(move |s: &mut Ui, v: f32, done: bool| {
+            s.drag(&id, done);
+            let m = kelvin_to_mired(v);
+            s.change(&id, |p, l| {
+                l.temperature = m;
+                p.temperature = Some(m);
+            });
+        })
+        .build()
+}
+
+/// A knob at `frac` (0..=1) along a track `knob` wide at each end: three grid columns whose
+/// outer two share the travel, so the knob's centre lands where the headless slider maps the
+/// pointer. Put the track itself in column span 0..3 and the knob in column 1.
+fn knob_grid(frac: f32, knob: f32) -> El {
+    let frac = frac.clamp(0.0, 1.0);
+    el().grow(1.0).shrink().min_w(knob).grid_columns(&[
+        GridTrack::new(0.0, frac * 2.0),
+        GridTrack::fixed(knob),
+        GridTrack::new(0.0, (1.0 - frac).max(0.0) * 2.0),
+    ])
+}
+
+/// `c` faded towards `bg` by `alpha`, opaque: for dimmed controls whose overlapping parts
+/// (a knob over its track) must not show through each other.
+fn faded(c: Color, bg: Color, alpha: f32) -> Color {
+    let a = alpha.clamp(0.0, 1.0);
+    Color { r: bg.r + (c.r - bg.r) * a, g: bg.g + (c.g - bg.g) * a, b: bg.b + (c.b - bg.b) * a, a: c.a }
+}
+
+/// `a` to `b` by `t` (0..=1), alpha included.
+fn mix(a: Color, b: Color, t: f32) -> Color {
+    let t = t.clamp(0.0, 1.0);
+    Color { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: a.a + (b.a - a.a) * t }
+}
+
+/// Warm (2900 K) to cool (7000 K), as fractions along the temperature range.
+const TEMP_STOPS: [(f32, u32); 5] =
+    [(0.0, 0xffb35c), (0.35, 0xffdcae), (0.55, 0xffffff), (0.80, 0xcfdfff), (1.0, 0x9fbfff)];
+
+/// The temperature gradient, each stop faded towards `bg` by `alpha`.
+fn temp_stops(bg: Color, alpha: f32) -> Vec<(f32, Color)> {
+    TEMP_STOPS.iter().map(|&(t, c)| (t, faded(Color::srgb(c), bg, alpha))).collect()
+}
+
+/// Roughly the colour of the light at `frac` along the temperature range.
+fn temp_color(frac: f32) -> Color {
+    let f = frac.clamp(0.0, 1.0);
+    let i = TEMP_STOPS.iter().rposition(|&(t, _)| t <= f).unwrap_or(0).min(TEMP_STOPS.len() - 2);
+    let ((t0, c0), (t1, c1)) = (TEMP_STOPS[i], TEMP_STOPS[i + 1]);
+    mix(Color::srgb(c0), Color::srgb(c1), (f - t0) / (t1 - t0))
+}
+
+static PLUS: Icon = Icon {
+    name: "plus",
+    view: 16.0,
+    body: r#"<path d="M8 2.5v11M2.5 8h11" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none"/>"#,
+};
+static REFRESH: Icon = Icon {
+    name: "refresh",
+    view: 16.0,
+    body: r#"<path d="M13.5 8a5.5 5.5 0 1 1-1.6-3.9M13.5 2v3h-3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#,
+};
+static CLOSE: Icon = Icon {
+    name: "close",
+    view: 16.0,
+    body: r#"<path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none"/>"#,
+};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rune::{App, AppSpec, Env, Runtime};
+
+    /// A popover over an empty backend whose config lives in its own temp directory.
+    fn runtime(name: &str) -> Runtime<Ui> {
+        let dir = std::env::temp_dir().join(format!("ecc-ui-test-{name}-{}", std::process::id()));
+        let backend = Arc::new(Backend::new(dir.join("lights.json")));
+        let handle = App::new(AppSpec::new("t", (WIDTH, 520.0), || unreachable!(), view)).handle();
+        let mut rt = Runtime::new(Ui::new(backend, handle), view, (WIDTH, 520.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+        rt
+    }
+
+    fn click(rt: &mut Runtime<Ui>, key: &str) {
+        // Let anything the last change moved (a footer pushed down by a new row) come to rest.
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (x, y) = rt.find(key).unwrap_or_else(|| panic!("no element {key}"));
+        // As a mouse would: hovering fades in the row's remove button, which can't be
+        // pressed while it is still invisible.
+        rt.pointer_move(x, y);
+        for _ in 0..30 {
+            rt.frame(1.0 / 60.0);
+        }
+        rt.pointer_down(x, y);
+        rt.frame(1.0 / 60.0);
+        rt.pointer_up(x, y);
+        rt.frame(1.0 / 60.0);
+    }
+
+    #[test]
+    fn welcome_switches_change_the_choices_without_applying_them() {
+        let mut rt = runtime("welcome");
+        assert!(rt.find("setup").is_none());
+        rt.update(|s, _| s.setup = Some(Setup::default()));
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "setup-start-menu");
+        assert_eq!(rt.state.setup, Some(Setup { autostart: true, start_menu: false }));
+        click(&mut rt, "setup-autostart");
+        assert_eq!(rt.state.setup, Some(Setup { autostart: false, start_menu: false }));
+        assert!(rt.find("setup-done").is_some());
+    }
+
+    #[test]
+    fn plus_button_opens_the_add_row_focused_and_takes_typing() {
+        let mut rt = runtime("add");
+        assert!(rt.find("add-ip").is_none());
+        click(&mut rt, "add-toggle");
+        assert!(rt.state.adding && rt.state.add_ip.focused);
+        assert!(rt.find("add-ip").is_some());
+        rt.key(KeyEvent::from(Key::Text("10.0.0.5".into())));
+        rt.frame(1.0 / 60.0);
+        assert_eq!(rt.state.add_ip.text, "10.0.0.5");
+        click(&mut rt, "add-toggle");
+        assert!(!rt.state.adding && rt.find("add-ip").is_none());
+    }
+
+    #[test]
+    fn opening_the_add_row_keeps_the_popover_height() {
+        // The window fits its content; a height change on Windows flickers as it resizes.
+        let mut rt = runtime("add-height");
+        rt.update(|s, _| demo(s));
+        rt.frame(1.0 / 60.0);
+        let before = rt.content_height();
+        rt.update(|s, _| toggle_add_row(s));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("add-ip").is_some());
+        assert_eq!(rt.content_height(), before);
+    }
+
+    #[test]
+    fn escape_leaves_the_add_row_before_closing() {
+        let mut rt = runtime("add-escape");
+        rt.update(|s, _| {
+            s.visible = true;
+            toggle_add_row(s);
+        });
+        rt.frame(1.0 / 60.0);
+        rt.update(|s, tx| {
+            on_key(s, &KeyEvent::from(Key::Escape), tx);
+        });
+        assert!(!rt.state.adding && rt.state.visible);
+    }
+
+    #[test]
+    fn empty_list_shows_the_hint_and_lights_replace_it() {
+        let mut rt = runtime("empty");
+        assert!(rt.find("empty").is_some());
+        rt.update(|s, _| demo(s));
+        rt.frame(1.0 / 60.0);
+        assert!(rt.find("empty").is_none());
+        assert!(rt.find("light-A").is_some() && rt.find("light-C").is_some());
+    }
+
+    #[test]
+    fn forgetting_a_light_removes_its_card() {
+        let mut rt = runtime("remove");
+        rt.update(|s, _| demo(s));
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "remove-B");
+        assert!(rt.state.lights.iter().all(|l| l.id != "B"));
+        assert!(rt.find("light-B").is_none() && rt.find("light-A").is_some());
+    }
+
+    #[test]
+    fn answers_from_the_network_do_not_move_a_value_being_changed() {
+        let mut rt = runtime("hold");
+        rt.update(|s, _| demo(s));
+        rt.frame(0.0);
+        let s = &mut rt.state;
+        s.dragging = Some("A".into());
+        s.lights[0].brightness = 90;
+        let mut stale = s.lights.clone();
+        stale[0].brightness = 10;
+        stale[1].brightness = 77;
+        s.set_lights(stale);
+        assert_eq!(s.lights[0].brightness, 90, "the dragged light keeps its value");
+        assert_eq!(s.lights[1].brightness, 77, "the others take the new one");
+    }
+
+    #[test]
+    fn a_tray_click_right_after_a_blur_hide_does_not_reopen() {
+        let mut rt = runtime("guard");
+        let s = &mut rt.state;
+        s.visible = true;
+        s.hide();
+        assert!(!s.visible && s.hidden_at.is_some());
+        rt.update(|s, tx| s.toggle(None, tx));
+        rt.frame(0.0);
+        assert!(!rt.state.visible, "the click that blurred the popover only closes it");
+    }
+
+    #[test]
+    fn kelvin_and_mireds_round_trip_on_every_slider_step() {
+        let mut k = KELVIN_MIN;
+        while k <= KELVIN_MAX {
+            assert_eq!(mired_to_kelvin(kelvin_to_mired(k)), k, "at {k} K");
+            k += 50.0;
+        }
+    }
+
+    #[test]
+    fn mireds_clamp_to_the_light_range() {
+        assert_eq!(kelvin_to_mired(10_000.0), TEMP_MIN);
+        assert_eq!(kelvin_to_mired(1_000.0), TEMP_MAX);
+        assert_eq!(mired_to_kelvin(TEMP_MIN), 7000.0);
+        assert_eq!(mired_to_kelvin(TEMP_MAX), 2900.0);
+    }
+}

@@ -1,0 +1,3 @@
+[toolchain]
+# Rune pins this toolchain; build with the same one.
+channel = "1.99.1"

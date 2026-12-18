@@ -1,0 +1,46 @@
+[package]
+name = "elgato-control-center"
+version = "1.0.0"
+description = "Minimal tray popover for controlling Elgato Key Lights"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/CubityFirst/elgato-control-center"
+
+[dependencies]
+# Rune is pre-release: pin a `dev` revision and bump it deliberately (every Rune line the same).
+# Only what the popover uses: tray + single instance (desktop-shell), the IP field (text-edit),
+# screen readers, real shadows (uber-shaders), system fonts (text-full) and Direct3D 12.
+rune = { git = "https://github.com/anomalyco/rune", rev = "77048f9540fadfdf8637dce152f4d71bc132e4a1", default-features = false, features = [
+    "desktop-shell",
+    "text-edit",
+    "accessibility",
+    "uber-shaders",
+    "text-full",
+    "direct-dx12",
+] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "77048f9540fadfdf8637dce152f4d71bc132e4a1", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+mdns-sd = "0.21"
+ureq = { version = "3", features = ["json"] }
+
+[target.'cfg(windows)'.dependencies]
+mslnk = "0.1.8"
+winreg = "0.55"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
+[dev-dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "77048f9540fadfdf8637dce152f4d71bc132e4a1", default-features = false, features = ["headless"] }
+
+[features]
+# Rune's headless CLI (`--snap`, `--tree`, `--scene`): `cargo run --features devtools -- --snap out.png`.
+devtools = ["rune/devtools"]
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
