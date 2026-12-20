@@ -85,6 +85,14 @@ fn header(s: &Ui) -> El {
     }
     let (on, total) = on_count(s);
     let count = if total == 0 { String::new() } else { format!("{on} of {total} on") };
+    let mut buttons = row()
+        .gap(2.0)
+        .child(icon_button("add-toggle", "Add a light by IP address", &PLUS, false).on_press(toggle_add_row))
+        .child(icon_button("rescan", "Rescan network", &REFRESH, s.scanning).on_press(press_rescan));
+    // The welcome panel holds the same two switches, and finishing it applies its own choices.
+    if s.setup.is_none() {
+        buttons = buttons.child(icon_button("settings-toggle", "Settings", &GEAR, false).on_press(toggle_settings));
+    }
     shell
         .pl(16.0)
         .child(text("Key Lights").font(font(12.0, 600.0)).color(c::muted()))
@@ -94,16 +102,7 @@ fn header(s: &Ui) -> El {
                 .color(c::muted())
                 .grow(1.0),
         )
-        .child(
-            row()
-                .gap(2.0)
-                .child(
-                    icon_button("add-toggle", "Add a light by IP address", &PLUS, false)
-                        .on_press(toggle_add_row),
-                )
-                .child(icon_button("rescan", "Rescan network", &REFRESH, s.scanning).on_press(press_rescan))
-                .child(icon_button("settings-toggle", "Settings", &GEAR, false).on_press(toggle_settings)),
-        )
+        .child(buttons)
 }
 
 fn add_row(s: &Ui) -> El {

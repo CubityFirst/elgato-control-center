@@ -278,8 +278,9 @@ impl Ui {
 
     /// Writes one setting, then shows what Windows has now whether or not that worked.
     fn apply_setting(&mut self, what: &str, result: std::io::Result<()>) {
-        if let Err(e) = result {
-            self.set_status(format!("Couldn't change {what}: {e}"), true);
+        match result {
+            Ok(()) => self.status = None,
+            Err(e) => self.set_status(format!("Couldn't change {what}: {e}"), true),
         }
         if self.settings.is_some() {
             self.settings = Some(Setup::current());
@@ -712,6 +713,7 @@ mod tests {
         click(&mut rt, "setup-autostart");
         assert_eq!(rt.state.setup, Some(Setup { autostart: false, start_menu: false }));
         assert!(rt.find("setup-done").is_some());
+        assert!(rt.find("settings-toggle").is_none(), "the welcome holds the settings itself");
     }
 
     #[test]
