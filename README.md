@@ -16,6 +16,8 @@ trademarks and are used here only to say which lights this works with.
 - Tray icon reflects state: filled disc when any light is on, ring when all are off,
   dimmed when no light is reachable. It follows the taskbar's light/dark theme.
 - Tray menu: Open, All lights on/off, Rescan network, Start with Windows, Show in Start menu, Quit.
+- Settings (the gear in the popover's header): Start with Windows and Show in Start menu,
+  in place of the lights until you close them.
 - Launching the app again while it runs opens the popover.
 - Remembers known lights between launches (`%APPDATA%\local.elgato-control-center\lights.json`),
   keyed by serial number, so a light that DHCP moves to a new IP is followed rather than duplicated.
@@ -70,7 +72,7 @@ To look at the popover without a light, render it headlessly with sample data:
 cargo run --features devtools -- --snap popover.png --scene demo --size 320x520 --scale 2
 ```
 
-Scenes: `demo`, `empty`, `adding`, `welcome`.
+Scenes: `demo`, `empty`, `adding`, `settings`, `welcome`.
 
 ## Layout
 

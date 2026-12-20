@@ -62,9 +62,12 @@ pub struct Ui {
     hidden_at: Option<Instant>,
     /// First-run choices, while the welcome panel is up.
     pub setup: Option<Setup>,
+    /// While the settings panel is open: the settings as Windows has them.
+    settings: Option<Setup>,
 }
 
-/// What the first-run panel will set up when it's confirmed.
+/// What the first-run panel will set up when it's confirmed, or (in the settings panel) what
+/// is set up now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Setup {
     pub autostart: bool,
@@ -74,6 +77,13 @@ pub struct Setup {
 impl Default for Setup {
     fn default() -> Self {
         Setup { autostart: true, start_menu: true }
+    }
+}
+
+impl Setup {
+    /// Read back from Windows: Settings > Apps > Startup or the tray menu may change either.
+    fn current() -> Self {
+        Setup { autostart: crate::autostart::is_enabled(), start_menu: crate::install::start_menu_enabled() }
     }
 }
 
@@ -93,6 +103,7 @@ impl Ui {
             visible: false,
             hidden_at: None,
             setup: None,
+            settings: None,
         }
     }
 
@@ -157,6 +168,7 @@ impl Ui {
     fn hide(&mut self) {
         if self.visible {
             self.visible = false;
+            self.settings = None; // the panel is a detour: the next open shows the lights
             self.hidden_at = Some(Instant::now());
             self.me.hide();
         }
@@ -264,6 +276,16 @@ impl Ui {
         self.flush(id);
     }
 
+    /// Writes one setting, then shows what Windows has now whether or not that worked.
+    fn apply_setting(&mut self, what: &str, result: std::io::Result<()>) {
+        if let Err(e) = result {
+            self.set_status(format!("Couldn't change {what}: {e}"), true);
+        }
+        if self.settings.is_some() {
+            self.settings = Some(Setup::current());
+        }
+    }
+
     fn drag(&mut self, id: &str, done: bool) {
         if done {
             if self.dragging.as_deref() == Some(id) {
@@ -364,9 +386,11 @@ pub fn on_reopen(s: &mut Ui, _: bool, tx: &mut Tx) -> bool {
 
 pub fn on_key(s: &mut Ui, ev: &KeyEvent, _: &mut Tx) -> bool {
     if ev.key == Key::Escape {
-        // First Escape leaves the add row, the next closes the popover.
+        // First Escape leaves the add row or settings, the next closes the popover.
         if s.adding {
             toggle_add_row(s);
+        } else if s.settings.is_some() {
+            toggle_settings(s);
         } else {
             s.hide();
         }
@@ -384,6 +408,10 @@ pub const SCENES: &[(&str, fn(&mut Ui))] = &[
         demo(s);
         s.adding = true;
         s.set_status("No Elgato light answered at 10.0.0.9:9123", true);
+    }),
+    ("settings", |s| {
+        demo(s);
+        s.settings = Some(Setup { autostart: true, start_menu: false });
     }),
     ("welcome", |s| {
         s.lights.clear();
@@ -418,7 +446,8 @@ pub use view::view;
 
 // Element keys the tests (and screen-reader automation ids) rely on:
 // `add-toggle`, `rescan`, `add-ip`, `add-submit`, `status`, `empty`, `light-{id}`,
-// `power-{id}`, `remove-{id}`, `bri-{id}`, `temp-{id}`.
+// `power-{id}`, `remove-{id}`, `bri-{id}`, `temp-{id}`, `settings-toggle`, `settings`,
+// `settings-autostart`, `settings-start-menu`.
 
 /// The light's name, or a stand-in while it has none.
 fn display_name(l: &Light) -> String {
@@ -490,6 +519,23 @@ fn forget(id: &str) -> impl Fn(&mut Ui) + 'static {
 fn toggle_add_row(s: &mut Ui) {
     s.adding = !s.adding;
     s.add_ip.focused = s.adding;
+}
+
+/// Swaps the lights for the settings panel, or back.
+fn toggle_settings(s: &mut Ui) {
+    s.settings = if s.settings.is_some() { None } else { Some(Setup::current()) };
+    s.adding = false;
+    s.add_ip.focused = false;
+}
+
+fn flip_autostart(s: &mut Ui) {
+    let result = crate::autostart::set_enabled(!crate::autostart::is_enabled());
+    s.apply_setting("Start with Windows", result);
+}
+
+fn flip_start_menu(s: &mut Ui) {
+    let result = crate::install::set_start_menu(!crate::install::start_menu_enabled());
+    s.apply_setting("the Start menu shortcut", result);
 }
 
 fn press_rescan(s: &mut Ui) {
@@ -616,6 +662,11 @@ static CLOSE: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M4 4l8 8M12 4l-8 8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" fill="none"/>"#,
 };
+static GEAR: Icon = Icon {
+    name: "gear",
+    view: 16.0,
+    body: r#"<path d="M6.45 3.24L6.74 1.52H9.26L9.55 3.24L10.27 3.54L11.69 2.53L13.47 4.31L12.46 5.73L12.76 6.45L14.48 6.74V9.26L12.76 9.55L12.46 10.27L13.47 11.69L11.69 13.47L10.27 12.46L9.55 12.76L9.26 14.48H6.74L6.45 12.76L5.73 12.46L4.31 13.47L2.53 11.69L3.54 10.27L3.24 9.55L1.52 9.26V6.74L3.24 6.45L3.54 5.73L2.53 4.31L4.31 2.53L5.73 3.54Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/><circle cx="8" cy="8" r="2" stroke="currentColor" stroke-width="1.3" fill="none"/>"#,
+};
 
 #[cfg(test)]
 mod tests {
@@ -661,6 +712,37 @@ mod tests {
         click(&mut rt, "setup-autostart");
         assert_eq!(rt.state.setup, Some(Setup { autostart: false, start_menu: false }));
         assert!(rt.find("setup-done").is_some());
+    }
+
+    #[test]
+    fn gear_swaps_the_lights_for_the_settings_and_back() {
+        let mut rt = runtime("settings");
+        rt.update(|s, _| demo(s));
+        rt.frame(1.0 / 60.0);
+        click(&mut rt, "settings-toggle");
+        let now = Setup::current();
+        assert_eq!(rt.state.settings, Some(now), "shows what Windows has");
+        assert!(rt.find("light-A").is_none() && rt.find("add-toggle").is_none());
+        assert!(rt.find("settings-autostart").is_some() && rt.find("settings-start-menu").is_some());
+        click(&mut rt, "settings-toggle");
+        assert!(rt.state.settings.is_none() && rt.find("settings").is_none());
+        assert!(rt.find("light-A").is_some());
+    }
+
+    #[test]
+    fn escape_and_hiding_leave_the_settings() {
+        let mut rt = runtime("settings-escape");
+        rt.update(|s, tx| {
+            s.visible = true;
+            toggle_settings(s);
+            on_key(s, &KeyEvent::from(Key::Escape), tx);
+        });
+        assert!(rt.state.settings.is_none() && rt.state.visible, "first Escape leaves settings");
+        rt.update(|s, _| {
+            toggle_settings(s);
+            s.hide();
+        });
+        assert!(rt.state.settings.is_none(), "the next open shows the lights");
     }
 
     #[test]
