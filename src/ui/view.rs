@@ -75,8 +75,24 @@ fn header(s: &Ui) -> El {
     if s.adding {
         return shell.pl(12.0).gap(6.0).child(add_row(s));
     }
+    if s.settings.is_some() {
+        return shell
+            .pl(16.0)
+            .child(text("Settings").font(font(12.0, 600.0)).color(c::muted()).grow(1.0))
+            .child(
+                icon_button("settings-toggle", "Close settings", &CLOSE, false).on_press(toggle_settings),
+            );
+    }
     let (on, total) = on_count(s);
     let count = if total == 0 { String::new() } else { format!("{on} of {total} on") };
+    let mut buttons = row()
+        .gap(2.0)
+        .child(icon_button("add-toggle", "Add a light by IP address", &PLUS, false).on_press(toggle_add_row))
+        .child(icon_button("rescan", "Rescan network", &REFRESH, s.scanning).on_press(press_rescan));
+    // The welcome panel holds the same two switches, and finishing it applies its own choices.
+    if s.setup.is_none() {
+        buttons = buttons.child(icon_button("settings-toggle", "Settings", &GEAR, false).on_press(toggle_settings));
+    }
     shell
         .pl(16.0)
         .child(text("Key Lights").font(font(12.0, 600.0)).color(c::muted()))
@@ -86,15 +102,7 @@ fn header(s: &Ui) -> El {
                 .color(c::muted())
                 .grow(1.0),
         )
-        .child(
-            row()
-                .gap(2.0)
-                .child(
-                    icon_button("add-toggle", "Add a light by IP address", &PLUS, false)
-                        .on_press(toggle_add_row),
-                )
-                .child(icon_button("rescan", "Rescan network", &REFRESH, s.scanning).on_press(press_rescan)),
-        )
+        .child(buttons)
 }
 
 fn add_row(s: &Ui) -> El {
@@ -152,17 +160,35 @@ fn power_switch(l: &Light) -> El {
     switch(format!("power-{}", l.id), "Power", l.on).on_press(toggle_power(&l.id))
 }
 
-/// A first-run choice: its name, and a switch for it.
-fn choice(key: &str, label: &str, on: bool, flip: fn(&mut Setup)) -> El {
+/// A setting or first-run choice: its name, and a switch for it.
+fn choice(key: &str, label: &str, on: bool, press: impl Fn(&mut Ui) + 'static) -> El {
     row()
         .items_center()
         .gap(10.0)
         .child(text(label).font(font(13.0, 400.0)).color(c::text()).grow(1.0))
-        .child(switch(key.into(), label, on).on_press(move |s: &mut Ui| {
-            if let Some(setup) = s.setup.as_mut() {
-                flip(setup);
-            }
-        }))
+        .child(switch(key.into(), label, on).on_press(press))
+}
+
+/// Changes a first-run choice, without applying it yet.
+fn flip_setup(flip: fn(&mut Setup)) -> impl Fn(&mut Ui) + 'static {
+    move |s: &mut Ui| {
+        if let Some(setup) = s.setup.as_mut() {
+            flip(setup);
+        }
+    }
+}
+
+/// Stands in for the lights while open: each switch applies at once.
+fn settings_panel(now: Setup) -> El {
+    col()
+        .key("settings")
+        .pt(12.0)
+        .px(16.0)
+        .pb(16.0)
+        .gap(8.0)
+        .border_sides([1.0, 0.0, 0.0, 0.0], c::line())
+        .child(choice("settings-autostart", "Start with Windows", now.autostart, flip_autostart))
+        .child(choice("settings-start-menu", "Show in Start menu", now.start_menu, flip_start_menu))
 }
 
 /// Shown until the first launch is set up: what the app is, where it lives, and the two
@@ -202,12 +228,18 @@ fn welcome(setup: Setup) -> El {
         .child(
             col()
                 .gap(8.0)
-                .child(choice("setup-autostart", "Start with Windows", setup.autostart, |s| {
-                    s.autostart = !s.autostart
-                }))
-                .child(choice("setup-start-menu", "Add to Start menu", setup.start_menu, |s| {
-                    s.start_menu = !s.start_menu
-                })),
+                .child(choice(
+                    "setup-autostart",
+                    "Start with Windows",
+                    setup.autostart,
+                    flip_setup(|s| s.autostart = !s.autostart),
+                ))
+                .child(choice(
+                    "setup-start-menu",
+                    "Add to Start menu",
+                    setup.start_menu,
+                    flip_setup(|s| s.start_menu = !s.start_menu),
+                )),
         )
         .child(
             row()
@@ -386,6 +418,16 @@ fn empty_state() -> El {
         )
 }
 
+fn status(t: &str, err: bool) -> El {
+    text(t)
+        .key("status")
+        .font(font(12.0, 400.0))
+        .color(if err { c::error() } else { c::muted() })
+        .wrap()
+        .px(16.0)
+        .pb(8.0)
+}
+
 pub fn view(s: &Ui, _: &mut Cx<Ui>) -> El {
     let mut card = col()
         .key("card")
@@ -398,20 +440,23 @@ pub fn view(s: &Ui, _: &mut Cx<Ui>) -> El {
         .clip_rounded(12.0)
         .shadow(1.0, 3.0, Color::BLACK.alpha(0.4))
         .shadow(8.0, 24.0, Color::BLACK.alpha(0.45))
+        // Swapping the lights for the settings is instant, as in the header: a fading light card
+        // would show through the settings for a moment.
+        .child_exit_motion(rune::Anim::INSTANT)
+        .child_exit_opacity_motion(rune::Anim::INSTANT)
         .child(header(s));
+    if let Some(now) = s.settings {
+        // Only an outcome (a setting that wouldn't change), not the scan going on behind.
+        if let Some((t, err)) = &s.status {
+            card = card.child(status(t, *err));
+        }
+        return col().key("root").w_full().padding(MARGIN).child(card.child(settings_panel(now)));
+    }
     if let Some(setup) = s.setup {
         card = card.child(welcome(setup));
     }
     if let Some((t, err)) = status_line(s) {
-        card = card.child(
-            text(t)
-                .key("status")
-                .font(font(12.0, 400.0))
-                .color(if err { c::error() } else { c::muted() })
-                .wrap()
-                .px(16.0)
-                .pb(8.0),
-        );
+        card = card.child(status(t, err));
     }
     if !s.lights.is_empty() {
         let list = s.lights.iter().fold(col().key("lights"), |c, l| c.child(light_card(l)));
