@@ -69,10 +69,10 @@ cargo test -- --ignored
 To look at the popover without a light, render it headlessly with sample data:
 
 ```
-cargo run --features devtools -- --snap popover.png --scene demo --size 320x520 --scale 2
+cargo run --features devtools -- --window popover --snap popover.png --scene demo --scale 2
 ```
 
-Scenes: `demo`, `empty`, `adding`, `settings`, `welcome`.
+Scenes: `demo`, `empty`, `scanning`, `adding`, `settings`, `welcome`.
 
 ## Layout
 

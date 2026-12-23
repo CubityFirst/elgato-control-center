@@ -55,8 +55,7 @@ fn icon_button(key: &str, label: &str, glyph: &'static Icon, spin: bool) -> El {
 }
 
 /// Height of every row the header holds (its buttons, the IP field), so swapping between the
-/// title and the add row never changes the window's height. Resizing the window on Windows
-/// shows a frame of the old picture at the new size: a visible flicker.
+/// title and the add row never moves the rest of the card.
 const HEADER_ROW_H: f32 = 28.0;
 
 /// The header row, holding either the title and its buttons or, while adding, the IP field.
@@ -84,7 +83,15 @@ fn header(s: &Ui) -> El {
             );
     }
     let (on, total) = on_count(s);
-    let count = if total == 0 { String::new() } else { format!("{on} of {total} on") };
+    // A scan is announced in place of the count, not on a line of its own: see HEADER_ROW_H.
+    // With no lights the empty state says it instead.
+    let count = if s.scanning && !s.lights.is_empty() {
+        "Searching…".into()
+    } else if total == 0 {
+        String::new()
+    } else {
+        format!("{on} of {total} on")
+    };
     let mut buttons = row()
         .gap(2.0)
         .child(icon_button("add-toggle", "Add a light by IP address", &PLUS, false).on_press(toggle_add_row))
@@ -398,7 +405,10 @@ static BULB: Icon = Icon {
     body: r#"<path d="M5.5 11.2C4.3 10.3 3.5 8.9 3.5 7.3a4.5 4.5 0 0 1 9 0c0 1.6-.8 3-2 3.9v1.3H5.5z" stroke="currentColor" stroke-width="1.1" stroke-linejoin="round" fill="none"/><path d="M6 14.5h4" stroke="currentColor" stroke-width="1.1" stroke-linecap="round" fill="none"/>"#,
 };
 
-fn empty_state() -> El {
+/// Stands in for the lights while there are none. A scan changes only its title, so starting
+/// or finishing one never changes the height of the card.
+fn empty_state(scanning: bool) -> El {
+    let title = if scanning { "Searching the network…" } else { "No lights found" };
     col()
         .key("empty")
         .items_center()
@@ -408,7 +418,7 @@ fn empty_state() -> El {
         .pb(28.0)
         .border_sides([1.0, 0.0, 0.0, 0.0], c::line())
         .child(icon(&BULB, 32.0).color(c::muted()).mb(8.0))
-        .child(text("No lights found").font(font(14.0, 600.0)).color(c::text()))
+        .child(text(title).font(font(14.0, 600.0)).color(c::text()))
         .child(
             text("Make sure the light is on the same network, then rescan or add it by IP.")
                 .font(font(12.0, 400.0))
@@ -446,23 +456,28 @@ pub fn view(s: &Ui, _: &mut Cx<Ui>) -> El {
         .child_exit_opacity_motion(rune::Anim::INSTANT)
         .child(header(s));
     if let Some(now) = s.settings {
-        // Only an outcome (a setting that wouldn't change), not the scan going on behind.
         if let Some((t, err)) = &s.status {
             card = card.child(status(t, *err));
         }
-        return col().key("root").w_full().padding(MARGIN).child(card.child(settings_panel(now)));
+        return root(s, card.child(settings_panel(now)));
     }
     if let Some(setup) = s.setup {
         card = card.child(welcome(setup));
     }
-    if let Some((t, err)) = status_line(s) {
-        card = card.child(status(t, err));
+    if let Some((t, err)) = &s.status {
+        card = card.child(status(t, *err));
     }
     if !s.lights.is_empty() {
         let list = s.lights.iter().fold(col().key("lights"), |c, l| c.child(light_card(l)));
         card = card.child(list.scroll(ScrollSpec::default()).shrink().min_h(0.0));
-    } else if !s.scanning {
-        card = card.child(empty_state());
+    } else {
+        card = card.child(empty_state(s.scanning));
     }
-    col().key("root").w_full().padding(MARGIN).child(card)
+    root(s, card)
+}
+
+/// The whole window: transparent around the card, which hangs from the edge by the tray icon.
+fn root(s: &Ui, card: El) -> El {
+    let window = col().key("root").w_full().h_full().padding(MARGIN);
+    if s.edge == ScreenEdge::Top { window } else { window.justify_end() }.child(card.shrink())
 }

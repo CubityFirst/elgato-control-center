@@ -9,7 +9,8 @@ repository = "https://github.com/CubityFirst/elgato-control-center"
 [dependencies]
 # Rune is pre-release: pin a `dev` revision and bump it deliberately (every Rune line the same).
 # Only what the popover uses: tray + single instance (desktop-shell), the IP field (text-edit),
-# screen readers, real shadows (uber-shaders), system fonts (text-full) and Direct3D 12.
+# screen readers, real shadows (uber-shaders), system fonts (text-full), Direct3D 12, and the CPU
+# painter (cpu-boot) the popover's layered window needs.
 rune = { git = "https://github.com/anomalyco/rune", rev = "77048f9540fadfdf8637dce152f4d71bc132e4a1", default-features = false, features = [
     "desktop-shell",
     "text-edit",
@@ -17,6 +18,7 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "77048f9540fadfdf8637d
     "uber-shaders",
     "text-full",
     "direct-dx12",
+    "cpu-boot",
 ] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "77048f9540fadfdf8637dce152f4d71bc132e4a1", default-features = false }
 serde = { version = "1", features = ["derive"] }
