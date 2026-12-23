@@ -10,12 +10,43 @@ mod tray_look;
 mod ui;
 
 use backend::{Backend, Event};
-use rune::{
-    App, AppSpec, ResizeAnchor, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, WindowOptions,
-};
+use rune::{App, AppSpec, OverlayHandle, Tray, TrayEvent, TrayIcon, TrayItem, TraySpec, Tx, el};
 use std::sync::{Arc, Mutex};
 use tray_look::TrayLook;
 use ui::Ui;
+
+/// The app itself has no window of its own, only the tray icon and the popover's overlay.
+struct Shell {
+    popover: OverlayHandle<Ui>,
+}
+
+/// Uninstalling asks a running copy to quit through a link (see `install::QUIT_LINK`).
+fn on_open_url(_: &mut Shell, url: &str, tx: &mut Tx) {
+    if url.eq_ignore_ascii_case(install::QUIT_LINK) {
+        tx.quit();
+    }
+}
+
+/// A second launch of the app shows the popover.
+fn on_reopen(s: &mut Shell, _: bool, _: &mut Tx) -> bool {
+    s.popover.update(|s, _| s.show(None));
+    true
+}
+
+/// Adds the popover to `app`. Its state holds its own handle, which exists only once added.
+fn add_popover(app: &rune::AppHandle<Shell>, backend: Arc<Backend>, first_run: bool) -> OverlayHandle<Ui> {
+    let me = Arc::new(std::sync::OnceLock::new());
+    let slot = me.clone();
+    let handle = app.overlay(move || {
+        let mut ui = Ui::new(backend, me.get().cloned().expect("set below, before the app runs"));
+        if first_run {
+            ui.setup = Some(ui::Setup::default());
+        }
+        (ui::overlay(), ui)
+    });
+    let _ = slot.set(handle.clone());
+    handle
+}
 
 /// Names this app for single-instance hand-off; a second launch opens the popover instead.
 const APP_ID: &str = "local.elgato-control-center";
@@ -95,39 +126,15 @@ fn main() {
 
     let backend = Arc::new(Backend::new(backend::default_config_path()));
 
-    let spec = AppSpec::<Ui> {
-        on_key: Some(ui::on_key),
+    let spec = AppSpec::<Shell> {
         families: ("Segoe UI", "ui-monospace"),
-        scenes: ui::SCENES,
-        ..AppSpec::new("Elgato Lights", (ui::WIDTH, 240.0), || unreachable!(), ui::view)
+        ..AppSpec::new("Elgato Lights", (ui::WIDTH, 240.0), || unreachable!(), |_, _| el())
     };
-    let popover = WindowOptions::default()
-        .visible(false)
-        .borderless(true)
-        .transparent(true)
-        .always_on_top(true)
-        .resizable(false)
-        .min_size((0.0, 0.0))
-        .windows(|w| w.tool_window(true));
-    let app = App::new(spec)
-        .window_options(popover)
-        .keep_running()
-        .fit_content_height()
-        .resize_anchor(ResizeAnchor::Bottom)
-        .on_focus(ui::on_focus)
-        .on_reopen(ui::on_reopen)
-        .on_open_url(ui::on_open_url)
-        .on_window_geometry(ui::on_geometry);
-    let handle = app.handle();
-    let init_backend = backend.clone();
-    let init_handle = handle.clone();
-    let app = app.init(move || {
-        let mut ui = Ui::new(init_backend.clone(), init_handle.clone());
-        if first_run {
-            ui.setup = Some(ui::Setup::default());
-        }
-        ui
-    });
+    let app = App::new(spec).windowless().on_reopen(on_reopen).on_open_url(on_open_url);
+    let shell = app.handle();
+    let handle = add_popover(&shell, backend.clone(), first_run);
+    let popover = handle.clone();
+    let app = app.init(move || Shell { popover });
 
     let tray_slot: TraySlot = Arc::new(Mutex::new(None));
 
@@ -171,7 +178,7 @@ fn main() {
         let tray = Tray::new(spec, move |event| match event {
             TrayEvent::Activate { .. } => {
                 let rect = slot.lock().unwrap().as_ref().and_then(Tray::rect);
-                ui.update(move |s, tx| s.toggle(rect, tx));
+                ui.update(move |s, _| s.toggle(rect));
             }
             // Settings > Apps > Startup may have changed it since the menu was built.
             TrayEvent::MenuOpened => {
@@ -182,7 +189,7 @@ fn main() {
             TrayEvent::Menu(id) => match id.as_str() {
                 "open" => {
                     let rect = slot.lock().unwrap().as_ref().and_then(Tray::rect);
-                    ui.update(move |s, tx| s.show(rect, tx));
+                    ui.update(move |s, _| s.show(rect));
                 }
                 "all_on" => {
                     let b = b.clone();
@@ -209,7 +216,7 @@ fn main() {
                         tray.set_menu(tray_menu());
                     }
                 }
-                "quit" => ui.quit(),
+                "quit" => shell.quit(),
                 _ => {}
             },
             _ => {}
@@ -219,11 +226,11 @@ fn main() {
                 // First launch: open straight away with the welcome panel, by the new icon.
                 if first_run {
                     let rect = tray.rect();
-                    handle.update(move |s, tx| s.show(rect, tx));
+                    handle.update(move |s, _| s.show(rect));
                 }
                 *tray_slot.lock().unwrap() = Some(tray);
             }
-            Err(_) => handle.open(), // no notification area: fall back to the popover alone
+            Err(_) => handle.update(|s, _| s.show(None)), // no notification area: fall back to the popover alone
         }
 
         // Initial discovery in the background so the tray appears immediately.

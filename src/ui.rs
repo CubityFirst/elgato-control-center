@@ -4,8 +4,9 @@ use crate::backend::Backend;
 use crate::lights::{Light, Patch, TEMP_MAX, TEMP_MIN};
 use rune::tok::TextStyle;
 use rune::{
-    AppHandle, Color, Cx, El, GridTrack, Icon, Key, KeyEvent, LoopSpec, ResizeAnchor, ScrollSpec,
-    TextEdit, Tx, WindowGeometry, col, el, icon, row, text, text_input,
+    Align, Color, Cx, DisplayTarget, El, GridTrack, Icon, Key, KeyEvent, KeyPolicy, LoopSpec, OverlayHandle,
+    OverlayInput, OverlayOptions, OverlayPlacement, OverlaySpec, RendererKind, ScreenEdge, ScrollSpec, TextEdit, Tx,
+    col, el, icon, row, text, text_input,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -17,6 +18,8 @@ pub const WIDTH: f32 = 320.0;
 const MARGIN: f32 = 12.0;
 /// The card never grows past this; the light list scrolls instead.
 const CARD_MAX_H: f32 = 616.0;
+/// Logical height of the popover window: the tallest card and its margin.
+const HEIGHT: f32 = CARD_MAX_H + 2.0 * MARGIN;
 /// A tray click this soon after the popover hid (by losing focus to that very click) closes it.
 const REOPEN_GUARD: Duration = Duration::from_millis(300);
 
@@ -49,7 +52,7 @@ fn patch_is_empty(p: &Patch) -> bool {
 
 pub struct Ui {
     backend: Arc<Backend>,
-    me: AppHandle<Ui>,
+    me: OverlayHandle<Ui>,
     lights: Vec<Light>,
     scanning: bool,
     status: Option<(String, bool)>,
@@ -64,6 +67,8 @@ pub struct Ui {
     pub setup: Option<Setup>,
     /// While the settings panel is open: the settings as Windows has them.
     settings: Option<Setup>,
+    /// The window edge the card hangs from: the one by the tray icon.
+    edge: ScreenEdge,
 }
 
 /// What the first-run panel will set up when it's confirmed, or (in the settings panel) what
@@ -88,7 +93,7 @@ impl Setup {
 }
 
 impl Ui {
-    pub fn new(backend: Arc<Backend>, me: AppHandle<Ui>) -> Self {
+    pub fn new(backend: Arc<Backend>, me: OverlayHandle<Ui>) -> Self {
         let lights = backend.snapshot();
         Ui {
             backend,
@@ -104,6 +109,7 @@ impl Ui {
             hidden_at: None,
             setup: None,
             settings: None,
+            edge: ScreenEdge::Bottom,
         }
     }
 
@@ -146,23 +152,30 @@ impl Ui {
     // ---------- showing and hiding ----------
 
     /// The tray icon was clicked.
-    pub fn toggle(&mut self, tray: Option<[i32; 4]>, tx: &mut Tx) {
+    pub fn toggle(&mut self, tray: Option<[i32; 4]>) {
         if self.visible {
             self.hide();
         } else if !self.hidden_at.is_some_and(|t| t.elapsed() < REOPEN_GUARD) {
-            self.show(tray, tx);
+            self.show(tray);
         }
     }
 
-    pub fn show(&mut self, tray: Option<[i32; 4]>, tx: &mut Tx) {
-        let (anchor, pos) = placement(tray);
-        tx.set_resize_anchor(anchor);
-        if let Some(pos) = pos {
-            self.me.set_position(pos);
-        }
+    pub fn show(&mut self, tray: Option<[i32; 4]>) {
+        self.place(tray);
         self.visible = true;
-        self.me.open();
+        self.me.show();
+        self.me.request_keys();
         self.refresh();
+    }
+
+    /// Puts the window beside the tray icon, no taller than the display has room for.
+    fn place(&mut self, tray: Option<[i32; 4]>) {
+        if let Some((display, room, edge, place)) = placement(tray) {
+            self.edge = edge;
+            self.me.set_display(display);
+            self.me.set_placement(Some(place));
+            self.me.resize((WIDTH, HEIGHT.min(room)));
+        }
     }
 
     fn hide(&mut self) {
@@ -298,11 +311,29 @@ impl Ui {
     }
 }
 
-// ---------- placement ----------
+// ---------- the overlay ----------
+
+/// The popover's window: an overlay painted on the CPU into a Win32 layered window. It is always
+/// as tall as the card can get, so a card that grows or shrinks changes only pixels. (When the
+/// window itself changes size, Rune draws the first frame into a buffer of the old size, and the
+/// popover flickers.) Windows sends clicks on fully transparent pixels to whatever is behind.
+pub fn overlay() -> OverlaySpec<Ui> {
+    OverlaySpec::new("popover", (WIDTH, HEIGHT), view)
+        .options(OverlayOptions {
+            keys: KeyPolicy::OnDemand,
+            input: OverlayInput::All,
+            ..OverlayOptions::default()
+        })
+        .renderer(RendererKind::Cpu)
+        .on_key(on_key)
+        .on_focus(on_focus)
+        .scenes(SCENES)
+}
 
 /// Where to put the popover for a tray icon at `tray` (physical `[x, y, w, h]`): above it,
-/// growing upwards, or below it when the taskbar is at the top of the screen.
-fn placement(tray: Option<[i32; 4]>) -> (ResizeAnchor, Option<(i32, i32)>) {
+/// growing upwards, or below it when the taskbar is at the top of the screen. Also the height of
+/// the display's work area, and the edge of it the popover hangs from.
+fn placement(tray: Option<[i32; 4]>) -> Option<(DisplayTarget, f32, ScreenEdge, OverlayPlacement)> {
     let displays = rune::displays();
     let display = tray
         .and_then(|[x, y, w, h]| {
@@ -315,53 +346,34 @@ fn placement(tray: Option<[i32; 4]>) -> (ResizeAnchor, Option<(i32, i32)>) {
             })
         })
         .or_else(|| displays.iter().find(|d| d.primary))
-        .or(displays.first());
-    let Some(display) = display else {
-        return (ResizeAnchor::Bottom, None);
-    };
-    let scale = display.scale;
-    let ((wa_x, wa_y), (wa_w, wa_h)) = display.work_area();
+        .or(displays.first())?;
+    let target = display.id.clone().map_or(DisplayTarget::Primary, DisplayTarget::Id);
+    let work = display.work_area();
+    let (edge, place) = place_in(work, display.scale, tray);
+    Some((target, (f64::from(work.1.1) / display.scale) as f32, edge, place))
+}
+
+fn place_in(
+    ((wa_x, wa_y), (wa_w, wa_h)): ((i32, i32), (u32, u32)),
+    scale: f64,
+    tray: Option<[i32; 4]>,
+) -> (ScreenEdge, OverlayPlacement) {
     let (wa_w, wa_h) = (wa_w as i32, wa_h as i32);
     let w = (f64::from(WIDTH) * scale).round() as i32;
     let gap = (6.0 * scale).round() as i32 - (f64::from(MARGIN) * scale).round() as i32;
-
-    let (anchor, x, y) = match tray {
-        Some([tx, ty, tw, th]) => {
-            let x = tx + tw / 2 - w / 2;
-            if ty < wa_y + wa_h / 2 {
-                // Taskbar at the top: hang the popover below the icon.
-                (ResizeAnchor::Top, x, ty + th + gap)
-            } else {
-                // `y` is where the window's bottom edge goes; the window is moved up by its
-                // own height once Rune lays it out (bottom anchor).
-                (ResizeAnchor::Bottom, x, ty - gap)
-            }
+    let (edge, x, margin) = match tray {
+        // Taskbar at the top: hang the popover below the icon.
+        Some([tx, ty, tw, th]) if ty < wa_y + wa_h / 2 => {
+            (ScreenEdge::Top, tx + tw / 2 - w / 2, (ty + th + gap - wa_y).clamp(0, wa_h))
         }
-        None => (ResizeAnchor::Bottom, wa_x + wa_w - w, wa_y + wa_h),
+        Some([tx, ty, tw, _]) => {
+            (ScreenEdge::Bottom, tx + tw / 2 - w / 2, (wa_y + wa_h - (ty - gap)).clamp(0, wa_h))
+        }
+        None => (ScreenEdge::Bottom, wa_x + wa_w - w, 0),
     };
     let x = x.clamp(wa_x, (wa_x + wa_w - w).max(wa_x));
-    match anchor {
-        ResizeAnchor::Top => (anchor, Some((x, y.clamp(wa_y, wa_y + wa_h)))),
-        _ => {
-            // Bottom-anchored: place the current frame's bottom edge at `y`.
-            let h = current_height();
-            (anchor, Some((x, (y.min(wa_y + wa_h) - h).max(wa_y))))
-        }
-    }
-}
-
-thread_local! {
-    static HEIGHT: std::cell::Cell<i32> = const { std::cell::Cell::new(0) };
-}
-
-fn current_height() -> i32 {
-    HEIGHT.with(std::cell::Cell::get)
-}
-
-/// Keeps the window's physical height for placement.
-pub fn on_geometry(_: &mut Ui, g: WindowGeometry, _: &mut Tx) -> bool {
-    HEIGHT.with(|h| h.set(g.physical_size.1 as i32));
-    false
+    let points = |px: i32| (f64::from(px) / scale) as f32;
+    (edge, OverlayPlacement::Edge { edge, margin: points(margin), align: Align::Start, inset: points(x - wa_x) })
 }
 
 // ---------- window hooks ----------
@@ -370,19 +382,6 @@ pub fn on_focus(s: &mut Ui, focused: bool, _: &mut Tx) {
     if !focused {
         s.hide();
     }
-}
-
-/// Uninstalling asks a running copy to quit through a link (see `install::QUIT_LINK`).
-pub fn on_open_url(_: &mut Ui, url: &str, tx: &mut Tx) {
-    if url.eq_ignore_ascii_case(crate::install::QUIT_LINK) {
-        tx.quit();
-    }
-}
-
-/// A second launch of the app shows the popover.
-pub fn on_reopen(s: &mut Ui, _: bool, tx: &mut Tx) -> bool {
-    s.show(None, tx);
-    true
 }
 
 pub fn on_key(s: &mut Ui, ev: &KeyEvent, _: &mut Tx) -> bool {
@@ -405,6 +404,10 @@ pub fn on_key(s: &mut Ui, ev: &KeyEvent, _: &mut Tx) -> bool {
 pub const SCENES: &[(&str, fn(&mut Ui))] = &[
     ("demo", demo),
     ("empty", |s| s.lights.clear()),
+    ("scanning", |s| {
+        demo(s);
+        s.scanning = true;
+    }),
     ("adding", |s| {
         demo(s);
         s.adding = true;
@@ -482,15 +485,6 @@ fn brightness_frac(l: &Light) -> f32 {
 /// Where temperature sits along 2900..=7000 K, 0..=1 (warm at 0).
 fn kelvin_frac(l: &Light) -> f32 {
     (kelvin_of(l) - KELVIN_MIN) / (KELVIN_MAX - KELVIN_MIN)
-}
-
-/// The status line to show: an outcome, or the scan in progress. `(text, is_error)`.
-fn status_line(s: &Ui) -> Option<(&str, bool)> {
-    match &s.status {
-        Some((t, err)) => Some((t.as_str(), *err)),
-        None if s.scanning => Some(("Searching the network…", false)),
-        None => None,
-    }
 }
 
 /// How many reachable lights are on, of how many reachable.
@@ -678,10 +672,26 @@ mod tests {
     fn runtime(name: &str) -> Runtime<Ui> {
         let dir = std::env::temp_dir().join(format!("ecc-ui-test-{name}-{}", std::process::id()));
         let backend = Arc::new(Backend::new(dir.join("lights.json")));
-        let handle = App::new(AppSpec::new("t", (WIDTH, 520.0), || unreachable!(), view)).handle();
+        let handle = App::new(AppSpec::new("t", (WIDTH, 520.0), || (), |_: &(), _| el()))
+            .handle()
+            .overlay(|| -> (OverlaySpec<Ui>, Ui) { unreachable!() });
         let mut rt = Runtime::new(Ui::new(backend, handle), view, (WIDTH, 520.0), Env::new(true, 1.0));
         rt.frame(0.0);
         rt
+    }
+
+    /// The card's top and bottom once everything has come to rest. (`content_height` won't do:
+    /// the root fills the window whatever is in it.)
+    fn card(rt: &mut Runtime<Ui>) -> (f32, f32) {
+        for _ in 0..90 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (_, middle) = rt.find("card").expect("a card");
+        if rt.state.edge == ScreenEdge::Top {
+            (MARGIN, 2.0 * middle - MARGIN)
+        } else {
+            (2.0 * middle - (520.0 - MARGIN), 520.0 - MARGIN)
+        }
     }
 
     fn click(rt: &mut Runtime<Ui>, key: &str) {
@@ -767,11 +777,29 @@ mod tests {
         let mut rt = runtime("add-height");
         rt.update(|s, _| demo(s));
         rt.frame(1.0 / 60.0);
-        let before = rt.content_height();
+        let before = card(&mut rt);
         rt.update(|s, _| toggle_add_row(s));
         rt.frame(1.0 / 60.0);
         assert!(rt.find("add-ip").is_some());
-        assert_eq!(rt.content_height(), before);
+        assert_eq!(card(&mut rt), before);
+    }
+
+    #[test]
+    fn scanning_keeps_the_popover_height() {
+        for with_lights in [true, false] {
+            let mut rt = runtime(if with_lights { "scan-height" } else { "scan-height-empty" });
+            if with_lights {
+                rt.update(|s, _| demo(s));
+            }
+            rt.frame(1.0 / 60.0);
+            let before = card(&mut rt);
+            rt.update(|s, _| s.set_scanning(true));
+            rt.frame(1.0 / 60.0);
+            assert_eq!(card(&mut rt), before, "started, with_lights: {with_lights}");
+            rt.update(|s, _| s.set_scanning(false));
+            rt.frame(1.0 / 60.0);
+            assert_eq!(card(&mut rt), before, "finished, with_lights: {with_lights}");
+        }
     }
 
     #[test]
@@ -831,9 +859,58 @@ mod tests {
         s.visible = true;
         s.hide();
         assert!(!s.visible && s.hidden_at.is_some());
-        rt.update(|s, tx| s.toggle(None, tx));
+        rt.update(|s, _| s.toggle(None));
         rt.frame(0.0);
         assert!(!rt.state.visible, "the click that blurred the popover only closes it");
+    }
+
+    #[test]
+    fn popover_sits_above_the_tray_icon_or_below_it() {
+        let work = ((0, 0), (2560, 1392));
+        let edge = |scale, tray| match place_in(work, scale, tray).1 {
+            OverlayPlacement::Edge { edge, margin, align: Align::Start, inset } => (edge, margin, inset),
+            other => panic!("{other:?}"),
+        };
+        // Bottom taskbar: against it, centred on the icon, and kept on the screen.
+        assert_eq!(edge(1.0, Some([2000, 1400, 24, 24])), (ScreenEdge::Bottom, 0.0, 1852.0));
+        assert_eq!(edge(1.0, Some([2540, 1400, 24, 24])), (ScreenEdge::Bottom, 0.0, 2240.0));
+        assert_eq!(edge(2.0, Some([2000, 1400, 48, 48])), (ScreenEdge::Bottom, 0.0, 852.0));
+        assert_eq!(edge(1.0, None), (ScreenEdge::Bottom, 0.0, 2240.0));
+        let top = place_in(((0, 48), (2560, 1392)), 1.0, Some([2000, 12, 24, 24]));
+        assert!(matches!(top, (ScreenEdge::Top, OverlayPlacement::Edge { margin: 0.0, .. })), "{top:?}");
+    }
+
+    #[test]
+    fn the_card_hangs_from_the_edge_by_the_tray_icon_as_its_height_changes() {
+        for edge in [ScreenEdge::Bottom, ScreenEdge::Top] {
+            let mut rt = runtime(&format!("hang-{edge:?}"));
+            rt.update(|s, _| {
+                demo(s);
+                s.edge = edge;
+            });
+            let tall = card(&mut rt);
+            let header = |rt: &Runtime<Ui>| rt.find("header").unwrap().1;
+            let before = header(&rt);
+            rt.update(|s, _| s.lights.truncate(1));
+            let short = card(&mut rt);
+            assert!(short.1 - short.0 < tall.1 - tall.0 - 100.0, "{edge:?}: {tall:?} {short:?}");
+            // The header keeps its place under a top taskbar and comes down over a bottom one.
+            let moved = header(&rt) - before;
+            let shrunk = (tall.1 - tall.0) - (short.1 - short.0);
+            assert!((moved - if edge == ScreenEdge::Top { 0.0 } else { shrunk }).abs() < 1.0, "{edge:?}: {moved} {shrunk}");
+        }
+    }
+
+    #[test]
+    fn a_long_list_scrolls_inside_the_window() {
+        let mut rt = runtime("long");
+        rt.update(|s, _| {
+            demo(s);
+            let one = s.lights[0].clone();
+            s.lights = (0..12).map(|i| Light { id: format!("L{i}"), ..one.clone() }).collect();
+        });
+        let (top, _) = card(&mut rt);
+        assert!((top - MARGIN).abs() < 1.0, "fills the window and no more: {top}");
     }
 
     #[test]
